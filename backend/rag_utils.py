@@ -24,7 +24,7 @@ class BM25Index:
         n = len(docs)
         self.idf = {w: math.log(1 + (n - c + 0.5) / (c + 0.5)) for w, c in df.items()}
 
-    def rank(self, query, top=20):
+    def rank_scored(self, query, top=20):
         q = _tokens(query)
         scores = []
         for i, t in enumerate(self.tf):
@@ -34,7 +34,10 @@ class BM25Index:
                     s += self.idf[w] * t[w] * (self.k1 + 1) / (t[w] + self.k1 * (1 - self.b + self.b * self.len[i] / self.avg))
             scores.append(s)
         order = sorted(range(len(scores)), key=lambda i: -scores[i])
-        return [self.docs[i] for i in order[:top] if scores[i] > 0]
+        return [(self.docs[i], scores[i]) for i in order[:top] if scores[i] > 0]
+
+    def rank(self, query, top=20):
+        return [doc for doc, _ in self.rank_scored(query, top)]
 
 # ---------- property detection: "ASH-CHI", "Chicago", "Loop" -> ASH-CHI ----------
 def property_aliases(docs):
@@ -56,6 +59,7 @@ def detect_properties(query, aliases):
 
 _INDEX_CACHE = {}
 PROPERTY_BOOST = 2.0   # weight of the property-only ranking in the fusion
+DOMINANCE = 2.0        # a keyword hit scoring this many times the runner-up keeps a guaranteed slot
 
 def get_search_index(vectorstore):
     """Build the keyword index and property aliases once per vector store."""
@@ -69,7 +73,8 @@ def get_search_index(vectorstore):
 def retrieve_docs(query: str, k: int = 4, vectorstore=None, fetch_k: int = 30) -> list:
     index, aliases = get_search_index(vectorstore)
     dense = vectorstore.similarity_search(query, k=fetch_k)
-    sparse = index.rank(query, top=fetch_k)
+    scored = index.rank_scored(query, top=fetch_k)
+    sparse = [doc for doc, _ in scored]
 
     rankings = [(dense, 1.0), (sparse, 1.0)]
 
@@ -91,7 +96,17 @@ def retrieve_docs(query: str, k: int = 4, vectorstore=None, fetch_k: int = 30) -
     # Drop the property rows that belong to other properties than the ones the question names
     if mentioned:
         ranked = [d for d in ranked if d.metadata.get("property") in (None, *mentioned)]
-    return ranked[:k]
+    results = ranked[:k]
+
+    # Fusion ignores score size, so a chunk that is an overwhelming exact-term match (for example the
+    # "Double Queen" row) could be outvoted by several chunks that both searches rate only moderately.
+    # Such a dominant keyword hit therefore keeps a guaranteed slot.
+    if len(scored) > 1 and scored[0][1] >= DOMINANCE * scored[1][1]:
+        top_hit = scored[0][0]
+        allowed = not mentioned or top_hit.metadata.get("property") in (None, *mentioned)
+        if allowed and all(d.page_content != top_hit.page_content for d in results):
+            results = [top_hit] + results[: k - 1]
+    return results
 
 def retrieve(query: str, k: int = 4, vectorstore=None) -> list[str]:
     # Return each chunk with its content and the metadata used for citing the source
