@@ -9,7 +9,7 @@ import math, re
 from collections import Counter
 
 # ---------- lightweight BM25 (no extra dependency, so the same code runs in the Flask container) ----------
-_STOP = set("the a an and or of to in on at for is are was be by with as it its that this from if not can do does did i my me we you your what when how who which will would should could there any".split())
+_STOP = set("the a an and or of to in on at for is are was be by with as it its that this from if not can do does did i my me we you your what when how who which will would should could there any aurorastay".split())
 
 def _tokens(text):
     return [w for w in re.findall(r"\$?\d[\d,.:]*|[a-z][a-z\-]+", text.lower()) if w not in _STOP]
@@ -58,8 +58,11 @@ def detect_properties(query, aliases):
     return {code for code, names in aliases.items() if names & q}
 
 _INDEX_CACHE = {}
-PROPERTY_BOOST = 2.0   # weight of the property-only ranking in the fusion
-DOMINANCE = 2.0        # a keyword hit scoring this many times the runner-up keeps a guaranteed slot
+PROPERTY_BOOST = 2.0     # weight of the property-only ranking in the fusion
+DOMINANCE = 2.0          # a keyword hit scoring this many times the runner-up keeps a guaranteed slot
+EXPANSION_WEIGHT = 1.0   # the rewritten question votes as strongly as the original: a rule that only the policy wording finds must be able to outrank weak matches
+# Words that show a question is about the policy document itself (code, dates, owner) rather than its content
+DOCUMENT_TERMS = {"effective", "review", "owner", "version", "as-01", "as-02", "as-03", "as-04"}
 
 def get_search_index(vectorstore):
     """Build the keyword index and property aliases once per vector store."""
@@ -69,14 +72,23 @@ def get_search_index(vectorstore):
         _INDEX_CACHE[key] = (BM25Index(docs), property_aliases(docs))
     return _INDEX_CACHE[key]
 
-# Retrieve the top-k relevant chunks: dense search + keyword search, fused, then property-filtered
-def retrieve_docs(query: str, k: int = 4, vectorstore=None, fetch_k: int = 30) -> list:
+# Retrieve the top-k relevant chunks: dense + keyword search, fused, then property-filtered
+def retrieve_docs(query: str, k: int = 4, vectorstore=None, fetch_k: int = 30, extra_query: str = None) -> list:
     index, aliases = get_search_index(vectorstore)
-    dense = vectorstore.similarity_search(query, k=fetch_k)
-    scored = index.rank_scored(query, top=fetch_k)
-    sparse = [doc for doc, _ in scored]
 
-    rankings = [(dense, 1.0), (sparse, 1.0)]
+    # Cover-page chunks (policy code, effective date, owner) match any question that mentions "AuroraStay",
+    # so they are returned only when the question is about the policy document itself
+    wants_cover = bool(DOCUMENT_TERMS & set(re.findall(r"[a-z0-9\-]+", query.lower())))
+    keep = lambda d: wants_cover or d.metadata.get("content_type") != "cover"
+
+    dense = [d for d in vectorstore.similarity_search(query, k=fetch_k) if keep(d)]
+    scored = [(d, s) for d, s in index.rank_scored(query, top=fetch_k) if keep(d)]
+    rankings = [(dense, 1.0), ([d for d, _ in scored], 1.0)]
+
+    # A rewritten version of the question (guest wording -> policy wording) adds two more rankings
+    if extra_query:
+        rankings.append(([d for d in vectorstore.similarity_search(extra_query, k=fetch_k) if keep(d)], EXPANSION_WEIGHT))
+        rankings.append(([d for d, _ in index.rank_scored(extra_query, top=fetch_k) if keep(d)], EXPANSION_WEIGHT))
 
     # If the question names a property (code, city or neighbourhood), add a third ranking made of that
     # property's rows only, so they are not crowded out by generic chunks or by other properties' rows
@@ -108,11 +120,11 @@ def retrieve_docs(query: str, k: int = 4, vectorstore=None, fetch_k: int = 30) -
             results = [top_hit] + results[: k - 1]
     return results
 
-def retrieve(query: str, k: int = 4, vectorstore=None) -> list[str]:
+def retrieve(query: str, k: int = 4, vectorstore=None, extra_query: str = None) -> list[str]:
     # Return each chunk with its content and the metadata used for citing the source
     # (the local file path is dropped: it means nothing to the LLM or to hotel staff)
     chunks = []
-    for r in retrieve_docs(query, k=k, vectorstore=vectorstore):
+    for r in retrieve_docs(query, k=k, vectorstore=vectorstore, extra_query=extra_query):
         meta = {key: r.metadata[key] for key in ("document", "section", "also_in") if key in r.metadata}
         chunks.append(f"Content:\n{r.page_content}\n\nMetadata:\n{meta}")
     return chunks
@@ -157,6 +169,20 @@ def generate(query, retrieved_chunks, model) -> str:
 
     return model.invoke(prompt)
 
+USE_QUERY_REWRITE = True   # set to False to retrieve with the guest's original wording only
+
+def rewrite_query(query: str, model):
+    """Restate a guest's wording in the vocabulary of the policy documents (e.g. 'loud' -> 'noise, quiet hours')."""
+    prompt = f"""Rewrite the hotel guest question below as a short search query that uses the wording of hotel policy documents (for example: quiet hours, noise, cancellation deadline, no-show, pet fee, incidentals authorization hold, service animal, late checkout). Keep property names, property codes and rate plans exactly as written. Return only the search query.
+
+Question: {query}
+Search query:"""
+    try:
+        rewritten = model.invoke(prompt).content.strip().strip('"')
+    except Exception:
+        return None            # if the rewrite call fails, retrieval simply uses the original question
+    return rewritten[:300] or None
+
 # Define the full RAG pipeline combining retrieval and generation
 def rag(
     query: str,
@@ -177,8 +203,9 @@ def rag(
         openai_api_base=os.getenv('OPENAI_API_BASE')
     )
 
-    # Retrieve relevant chunks
-    retrieved_chunks = retrieve(query=query, k=k, vectorstore=vectorstore)
+    # Retrieve relevant chunks (using the original question plus a policy-wording rewrite of it)
+    search_query = rewrite_query(query, model) if USE_QUERY_REWRITE else None
+    retrieved_chunks = retrieve(query=query, k=k, vectorstore=vectorstore, extra_query=search_query)
 
     # Generate answer using retrieved chunks
     answer = generate(
